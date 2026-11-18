@@ -182,10 +182,95 @@ STARS_CATEGORY_RE = re.compile(r"Telegram.*(?:Звёзд|Звезд|Stars)", re.
 # ============================== Fragment API ==============================
 
 class FragmentError(Exception):
-    def __init__(self, method: str, text: str):
-        super().__init__(f"Fragment '{method}': {text}")
+    def __init__(self, method: str, text: str, response_fields: tuple[str, ...] = ()):
+        # Ответ Fragment может содержать персональные данные и секреты.
+        # Храним текст для сопоставления известных ошибок, но не печатаем его.
+        super().__init__("Fragment request failed")
         self.method = method
         self.error_text = text
+        self.response_fields = response_fields
+
+
+class FragmentNetworkError(FragmentError):
+    """Сетевая ошибка, которую проверка username может повторить."""
+
+
+_FRAGMENT_RESPONSE_FIELDS = (
+    "ok", "error", "found", "req_id", "transaction", "myself", "to_bot",
+    "amount", "item_title", "content", "button",
+)
+
+
+def _fragment_response_fields(data: dict) -> tuple[str, ...]:
+    """Только известные названия полей: без значений и произвольных ключей."""
+    return tuple(name for name in _FRAGMENT_RESPONSE_FIELDS if name in data)
+
+
+def _network_error_kind(error: Exception) -> str | None:
+    if isinstance(error, TimeoutError):
+        return "network timeout"
+    if isinstance(error, ConnectionError):
+        return "network connection"
+    # requests.exceptions также подменяется в тестах без реальных сетевых вызовов.
+    exceptions = getattr(requests, "exceptions", None)
+    for name, kind in (("Timeout", "network timeout"),
+                       ("ConnectionError", "network connection"),
+                       ("RequestException", "network error")):
+        cls = getattr(exceptions, name, None)
+        if isinstance(cls, type) and isinstance(error, cls):
+            return kind
+    return None
+
+
+def _fragment_diagnostic(error: Exception, stage: str) -> str:
+    """Предназначено для журнала и продавца; не содержит сырой ответ или исключение."""
+    stages = {
+        "searchStarsRecipient": "Проверка получателя в Fragment (searchStarsRecipient)",
+        "initBuyStarsRequest": "Создание заявки на покупку в Fragment (initBuyStarsRequest)",
+        "getBuyStarsLink": "Получение данных TON-платежа от Fragment (getBuyStarsLink)",
+        "parse": "Проверка данных TON-платежа от Fragment",
+    }
+    method = error.method if isinstance(error, FragmentError) else stage
+    label = stages.get(method, "Обращение к Fragment")
+    text = error.error_text if isinstance(error, FragmentError) else ""
+    if not isinstance(error, FragmentError):
+        text = _network_error_kind(error) or ""
+    descriptions = {
+        "network timeout": "Таймаут запроса. Проверьте доступность Fragment с сервера.",
+        "network connection": "Не удалось соединиться с Fragment. Проверьте сеть и доступность сайта с сервера.",
+        "network error": "Ошибка сети при обращении к Fragment. Проверьте соединение с сервера.",
+        "invalid json": "Fragment вернул ответ не в формате JSON. Проверьте доступность сайта и сессию.",
+        "invalid response type": "Fragment вернул JSON в неожиданном формате. Проверьте сессию и версию плагина.",
+        "no req_id": "Fragment ответил HTTP 200, но не вернул идентификатор заявки (req_id). Проверьте сессию cookies/hash и покупку на сайте Fragment.",
+        "no transaction in response": "Fragment не вернул данные транзакции. Проверьте подключение кошелька и сессию Fragment.",
+        "recipient not found": "Fragment не вернул данные получателя. Проверьте username и сессию Fragment.",
+        "expected exactly one payment message": "Fragment вернул неожиданное количество платёжных сообщений. Проверьте версию плагина.",
+        "payment amount must be positive": "Fragment вернул некорректную сумму платежа.",
+        "price was changed. please try again.": "Fragment сообщил, что цена изменилась. Обновите страницу Fragment и повторите проверку цены.",
+    }
+    if isinstance(error, FragmentError) and re.fullmatch(r"HTTP [1-5][0-9]{2}", text):
+        code = int(text[5:])
+        if code in (401, 403):
+            reason = f"Fragment вернул HTTP {code}. Проверьте авторизацию, cookies и hash."
+        elif code == 429:
+            reason = "Fragment вернул HTTP 429. Возможно, превышен лимит запросов; повторите позже."
+        elif code >= 500:
+            reason = f"Fragment вернул HTTP {code}. Возможен временный сбой сервиса; повторите позже."
+        else:
+            reason = f"Fragment вернул HTTP {code}. Проверьте доступность сайта и настройки сессии."
+    elif isinstance(error, FragmentError) and re.fullmatch(r"invalid quantity -?\d+", text):
+        reason = "Количество звёзд вне поддерживаемого диапазона 50–1 000 000."
+    elif text.lower() in descriptions:
+        reason = descriptions[text.lower()]
+    elif isinstance(error, FragmentError):
+        reason = "Fragment вернул ошибку или неожиданный ответ. Проверьте сессию и версию плагина."
+    else:
+        reason = "Не удалось обработать ответ Fragment. Проверьте сессию и версию плагина."
+    fields = getattr(error, "response_fields", ())
+    safe_fields = [name for name in _FRAGMENT_RESPONSE_FIELDS if name in fields]
+    if safe_fields:
+        reason += " Поля ответа: " + ", ".join(safe_fields) + "."
+    return f"{label}: {reason}"
 
 
 class FragmentAPI:
@@ -206,16 +291,25 @@ class FragmentAPI:
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         headers = dict(self.HEADERS)
         headers["Cookie"] = self.cookies
-        resp = requests.post(
-            self.BASE_URL, params={"hash": self.hash}, headers=headers, data=payload, timeout=30
-        )
+        method = payload.get("method", "?")
+        try:
+            resp = requests.post(
+                self.BASE_URL, params={"hash": self.hash}, headers=headers, data=payload, timeout=30
+            )
+        except Exception as e:  # noqa: BLE001
+            kind = _network_error_kind(e)
+            if kind is not None:
+                raise FragmentNetworkError(method, kind) from None
+            raise
         if resp.status_code != 200:
             raise FragmentError(payload.get("method", "?"), f"HTTP {resp.status_code}")
         try:
             data = resp.json()
-        except Exception as e:  # noqa: BLE001
-            raise FragmentError(payload.get("method", "?"), "invalid JSON") from e
-        if data and data.get("error"):
+        except Exception:  # noqa: BLE001
+            raise FragmentError(method, "invalid JSON") from None
+        if not isinstance(data, dict):
+            raise FragmentError(method, "invalid response type")
+        if data.get("error"):
             raise FragmentError(payload.get("method", "?"), str(data["error"]))
         return data
 
@@ -226,8 +320,8 @@ class FragmentAPI:
             "quantity": str(quantity) if quantity else "",
         })
         found = data.get("found")
-        if not found or not found.get("recipient"):
-            raise FragmentError("searchStarsRecipient", "recipient not found")
+        if not isinstance(found, dict) or not found.get("recipient"):
+            raise FragmentError("searchStarsRecipient", "recipient not found", _fragment_response_fields(data))
         return found
 
     def init_buy_stars_request(self, recipient: str, quantity: int) -> dict[str, Any]:
@@ -240,7 +334,7 @@ class FragmentAPI:
             "payment_method": "ton",
         })
         if not data.get("req_id"):
-            raise FragmentError("initBuyStarsRequest", "no req_id")
+            raise FragmentError("initBuyStarsRequest", "no req_id", _fragment_response_fields(data))
         return data
 
     def get_buy_stars_link(self, request_id: str, show_sender: bool = False) -> dict[str, Any]:
@@ -251,8 +345,8 @@ class FragmentAPI:
             "transaction": "1",
         })
         tr = data.get("transaction")
-        if not tr or not isinstance(tr.get("messages"), list) or not tr["messages"]:
-            raise FragmentError("getBuyStarsLink", "no transaction in response")
+        if not isinstance(tr, dict) or not isinstance(tr.get("messages"), list) or not tr["messages"]:
+            raise FragmentError("getBuyStarsLink", "no transaction in response", _fragment_response_fields(data))
         return data
 
 
@@ -786,6 +880,7 @@ class AutoStarsService:
                 username = order.get("telegram_username")
                 revision = order.get("username_revision", 0)
                 order["recipient_id"] = None
+                order["fragment_diagnostic"] = None
                 if not username or not USERNAME_FULL_RE.fullmatch(username):
                     order["status"], order["error"] = ST_WAITING_USERNAME, ERR_INVALID_USERNAME
                 elif self.fragment is None:
@@ -801,13 +896,13 @@ class AutoStarsService:
                         # Команда во время запроса не теряется: проверяем последний ответ.
                         order = current
                         continue
-                    for key in ("status", "error", "recipient_id"):
+                    for key in ("status", "error", "recipient_id", "fragment_diagnostic"):
                         current[key] = order.get(key)
                     self.storage.upsert(current)
                     result = current
                     break
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"{LOGGER_PREFIX} Ошибка проверки юзернейма заказа {order_id}: {e}")
+        except Exception:  # noqa: BLE001
+            logger.error(f"{LOGGER_PREFIX} Не удалось обработать проверку юзернейма заказа {order_id}.")
         finally:
             with self._checking_lock:
                 self._checking.discard(order_id)
@@ -824,21 +919,31 @@ class AutoStarsService:
                     and order.get("payment_attempt", {}).get("state") not in ("PENDING", "CONFIRMED"))
 
     def _do_check(self, order: dict, username: str) -> None:
+        order["fragment_diagnostic"] = None
         for attempt in range(3):
             try:
                 found = self.fragment.search_stars_recipient(username)
                 order["status"] = ST_READY
                 order["recipient_id"] = found["recipient"]
                 order["error"] = None
+                order["fragment_diagnostic"] = None
                 return
+            except FragmentNetworkError as e:
+                order["fragment_diagnostic"] = _fragment_diagnostic(e, "searchStarsRecipient")
+                logger.warning(f"{LOGGER_PREFIX} {order['fragment_diagnostic']} (попытка {attempt + 1})")
+                time.sleep(1)
             except FragmentError as e:
                 order["status"] = ST_WAITING_USERNAME
                 order["error"] = CHECK_USERNAME_ERRORS.get(
                     e.error_text.lower(), ERR_UNABLE_TO_FETCH_USERNAME
                 )
+                if order["error"] == ERR_UNABLE_TO_FETCH_USERNAME:
+                    order["fragment_diagnostic"] = _fragment_diagnostic(e, "searchStarsRecipient")
+                    logger.warning(f"{LOGGER_PREFIX} {order['fragment_diagnostic']}")
                 return
             except Exception as e:  # noqa: BLE001
-                logger.warning(f"{LOGGER_PREFIX} Ошибка проверки @{username} ({attempt + 1}): {e}")
+                order["fragment_diagnostic"] = _fragment_diagnostic(e, "searchStarsRecipient")
+                logger.warning(f"{LOGGER_PREFIX} {order['fragment_diagnostic']} (попытка {attempt + 1})")
                 time.sleep(1)
         order["status"], order["error"] = ST_WAITING_USERNAME, ERR_UNABLE_TO_FETCH_USERNAME
 
@@ -855,6 +960,12 @@ class AutoStarsService:
         template = mapping.get(order["error"])
         if template:
             self._send(order, format_message(template, order))
+        if order["error"] in (ERR_UNABLE_TO_FETCH_USERNAME, ERR_FRAGMENT_NOT_PROVIDED):
+            detail = order.get("fragment_diagnostic") or ERROR_DESC[order["error"]]
+            self._notify_admin(
+                f"⚠️ <b>AutoStars: ошибка заказа {html.escape(order['order_id'])}</b>\n"
+                f"{html.escape(detail)}"
+            )
 
     # ---------- команда покупателя /stars username ----------
 
@@ -1360,9 +1471,13 @@ class AutoStarsService:
             self._mark_for_review(uncertain, "Не найдены исходящие сообщения с ожидаемыми адресом, суммой и payload.")
 
     def _prepare_transfer(self, order: dict) -> dict | None:
+        order["fragment_diagnostic"] = None
+        stage = "initBuyStarsRequest"
         try:
             req = self.fragment.init_buy_stars_request(order["recipient_id"], order["stars_amount"])
+            stage = "getBuyStarsLink"
             link = self.fragment.get_buy_stars_link(req["req_id"], self.config.get("show_sender", False))
+            stage = "parse"
             if len(link["transaction"]["messages"]) != 1:
                 raise FragmentError("getBuyStarsLink", "expected exactly one payment message")
             msg = link["transaction"]["messages"][0]
@@ -1377,8 +1492,9 @@ class AutoStarsService:
                 "request_id": req["req_id"],
             }
         except Exception as e:  # noqa: BLE001
+            order["fragment_diagnostic"] = _fragment_diagnostic(e, stage)
             logger.error(f"{LOGGER_PREFIX} Ошибка получения ссылки Fragment "
-                         f"по заказу {order['order_id']}: {e}")
+                         f"по заказу {order['order_id']}: {order['fragment_diagnostic']}")
             order["status"], order["error"] = ST_ERROR, ERR_UNABLE_TO_FETCH_LINK
             return None
 
@@ -1395,6 +1511,8 @@ class AutoStarsService:
             if order.get("payment_attempt", {}).get("state") in ("PENDING", "CONFIRMED"):
                 raise RuntimeError("Нельзя повторить или вернуть платёж с неизвестным результатом.")
             order["status"], order["error"] = ST_ERROR, error
+            if error != ERR_UNABLE_TO_FETCH_LINK:
+                order["fragment_diagnostic"] = None
         self.storage.upsert(*orders)
         for order in orders:
             if order["retries_left"] <= 0:
@@ -1414,9 +1532,11 @@ class AutoStarsService:
         self._send(order, format_message(msgs.get("transaction_failed", ""), order))
         logger.error(f"{LOGGER_PREFIX} Заказ {order['order_id']} провалился: "
                      f"{ERROR_DESC.get(order['error'], order['error'])}.")
+        detail = order.get("fragment_diagnostic") if order["error"] == ERR_UNABLE_TO_FETCH_LINK else None
         self._notify_admin(
             f"❌ <b>AutoStars: ошибка заказа {html.escape(order['order_id'])}</b>\n"
             f"{html.escape(ERROR_DESC.get(order['error'], order['error']))}"
+            + (f"\n\n{html.escape(detail)}" if detail else "")
         )
         if self.config.get("refund_on_error"):
             self._refund(order)
