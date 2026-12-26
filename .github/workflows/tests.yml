@@ -23,6 +23,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Check syntax
         run: python -m py_compile autostars.py tests/test_payments.py
-      - name: Test payment recovery without network or signing
+      - name: Install wallet dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Test payments and W5 addresses offline
         run: python -m unittest discover -s tests -v
 
