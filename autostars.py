@@ -15,7 +15,7 @@ AutoStars — плагин автовыдачи Telegram Stars для FunPayCard
      (requests уже входит в зависимости FPC).
   3. Запустите FPC — рядом появится storage/plugins/autostars.json.
      Заполните в нём fragment_cookies, fragment_hash, ton_mnemonic
-     (сид-фраза кошелька W5) и, по желанию, ton_api_token.
+     (W5: 12 слов BIP-39 или 24 слова TON) и, по желанию, ton_api_token.
 
 ВНИМАНИЕ: плагин работает с реальными деньгами (TON). Используйте отдельный
 кошелёк под автовыдачу и держите на нём только рабочий баланс.
@@ -31,6 +31,8 @@ import json
 import time
 import base64
 import copy
+import hashlib
+import hmac
 import html
 import logging
 import tempfile
@@ -47,9 +49,11 @@ if TYPE_CHECKING:
 try:
     from pytoniq import WalletV5R1
     from pytoniq_core import Address, StateInit, Cell, begin_cell
-    from pytoniq_core.crypto.keys import mnemonic_is_valid, mnemonic_to_private_key
+    from pytoniq_core.crypto.keys import mnemonic_is_valid, mnemonic_to_private_key, words as bip39_words
     from pytoniq.contract.wallets.wallet_v5 import WALLET_V5_R1_CODE
+    from nacl.bindings import crypto_sign_seed_keypair
 
+    BIP39_INDEX = {word: i for i, word in enumerate(bip39_words)}
     PYTONIQ_AVAILABLE = True
     PYTONIQ_ERROR = None
 except Exception as e:  # noqa: BLE001
@@ -60,7 +64,7 @@ except Exception as e:  # noqa: BLE001
 # ============================== МЕТА-ДАННЫЕ ПЛАГИНА ==============================
 
 NAME = "AutoStars"
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 DESCRIPTION = (
     "Автовыдача Telegram Stars: покупка звёзд через Fragment и оплата с "
     "TON-кошелька W5. Требует: pip install pytoniq."
@@ -448,14 +452,50 @@ def extract_ref(payload_b64: str) -> str | None:
     return re.sub(r"[^A-Za-z0-9:#]", "", m.group()) if m else None
 
 
+def _w5_words(mnemonic: str) -> list[str]:
+    """Проверяет фразу перед сохранением и при загрузке из конфига."""
+    words = mnemonic.lower().split() if isinstance(mnemonic, str) else []
+    if len(words) not in (12, 24):
+        raise ValueError("Для W5 нужны 12 слов BIP-39 или 24 слова TON.")
+    if not PYTONIQ_AVAILABLE:
+        raise ValueError("Для проверки сид-фразы установите pytoniq.")
+    if any(word not in BIP39_INDEX for word in words):
+        raise ValueError("Проверьте написание слов сид-фразы W5.")
+
+    if len(words) == 24:
+        if not mnemonic_is_valid(words):
+            raise ValueError("Невалидная сид-фраза TON из 24 слов.")
+    else:
+        # BIP-39: 12 индексов по 11 бит содержат 128 бит энтропии и 4 бита контрольной суммы.
+        bits = 0
+        for word in words:
+            bits = (bits << 11) | BIP39_INDEX[word]
+        entropy = (bits >> 4).to_bytes(16, "big")
+        if (bits & 0xF) != (hashlib.sha256(entropy).digest()[0] >> 4):
+            raise ValueError("Неверная контрольная сумма сид-фразы BIP-39 из 12 слов.")
+    return words
+
+
+def _w5_keypair(mnemonic: str) -> tuple[bytes, bytes]:
+    words = _w5_words(mnemonic)
+    if len(words) == 24:
+        return mnemonic_to_private_key(words)
+
+    # BIP-39 без пароля, затем SLIP-0010 Ed25519 для первого счёта TON (m/44'/607'/0').
+    seed = hashlib.pbkdf2_hmac("sha512", " ".join(words).encode("ascii"), b"mnemonic", 2048)
+    node = hmac.digest(b"ed25519 seed", seed, "sha512")
+    for index in (44, 607, 0):
+        key, chain_code = node[:32], node[32:]
+        data = b"\x00" + key + (index | 0x80000000).to_bytes(4, "big")
+        node = hmac.digest(chain_code, data, "sha512")
+    return crypto_sign_seed_keypair(node[:32])
+
+
 class OfflineWallet:
     """Офлайн-кошелёк V5R1: создаёт и подписывает внешние сообщения (порт ton/wallet.py)."""
 
     def __init__(self, mnemonic: str):
-        words = mnemonic.strip().split()
-        if not mnemonic_is_valid(words):
-            raise ValueError("Невалидная сид-фраза.")
-        self.public_key, self.private_key = mnemonic_to_private_key(words)
+        self.public_key, self.private_key = _w5_keypair(mnemonic)
         data_cell = WalletV5R1.create_data_cell(
             self.public_key, wallet_id=WALLET_V5R1_ID, network_global_id=TON_NETWORK_GLOBAL_ID
         )
@@ -1741,7 +1781,7 @@ def register_settings(cardinal: "Cardinal", *args) -> None:
                  callback_data=f"asedit:fragment_cookies:{offset}"))
         kb.add(B(f"#️⃣ Fragment hash: {is_set(cfg.get('fragment_hash'))}",
                  callback_data=f"asedit:fragment_hash:{offset}"))
-        kb.add(B(f"🔐 Сид-фраза W5: {is_set(cfg.get('ton_mnemonic'))}",
+        kb.add(B(f"🔐 Сид-фраза W5 (12 или 24 слова): {is_set(cfg.get('ton_mnemonic'))}",
                  callback_data=f"asedit:ton_mnemonic:{offset}"))
         kb.add(B(f"🔑 tonapi токен: {is_set(cfg.get('ton_api_token'))}",
                  callback_data=f"asedit:ton_api_token:{offset}"))
@@ -1859,7 +1899,7 @@ def register_settings(cardinal: "Cardinal", *args) -> None:
             title = MESSAGE_LABELS.get(sub, sub)
             shown = f"\n\n<i>Текущее:</i>\n<code>{current}</code>" if current else ""
         elif key in SECRET_KEYS:
-            title = key
+            title = "сид-фразы W5 (12 слов BIP-39 или 24 слова TON)" if key == "ton_mnemonic" else key
             shown = "\n\n<i>(текущее значение скрыто)</i>"
         else:
             title = key
@@ -1887,6 +1927,14 @@ def register_settings(cardinal: "Cardinal", *args) -> None:
 
         if key.startswith("messages."):
             cfg.setdefault("messages", {})[key.split(".", 1)[1]] = value
+        elif key == "ton_mnemonic":
+            try:
+                cfg[key] = " ".join(_w5_words(value))
+            except ValueError as e:
+                bot.send_message(m.chat.id, f"❌ {e} Настройки не изменены.",
+                                 reply_markup=K().add(B("◀️ К настройкам",
+                                                        callback_data=f"asopen:{offset}")))
+                return
         elif key == "loop_interval_sec":
             try:
                 cfg[key] = max(2, int(value))
@@ -1911,7 +1959,12 @@ def register_settings(cardinal: "Cardinal", *args) -> None:
         save_config(cfg)
 
         back = K().add(B("◀️ К настройкам", callback_data=f"asopen:{offset}"))
-        bot.reply_to(m, "✅ Сохранено.", reply_markup=back)
+        if key == "ton_mnemonic":
+            # Не цитируем сообщение с сид-фразой.
+            bot.send_message(m.chat.id, "✅ Сид-фраза сохранена. Сверьте адрес W5 с кошельком.",
+                             reply_markup=back)
+        else:
+            bot.reply_to(m, "✅ Сохранено.", reply_markup=back)
 
         # Применяем ключи провайдеров на лету.
         if key in PROVIDER_KEYS and SERVICE is not None:
